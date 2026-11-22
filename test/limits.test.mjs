@@ -3,7 +3,7 @@
  *
  * 重点覆盖三类容易错的地方：
  * 1. 「先撞墙」的判断边界（等于账户额度算不算撞墙）
- * 2. 进度条的格子数（少一格多一格在窄面板里很难看）
+ * 2. 进度条的量化（半格边界、分区格数之和、画出来的和读数是否同源）
  * 3. 倒计时跨天/跨小时的进位
  *
  * 运行：npm test（verify 会先 build）
@@ -13,11 +13,14 @@ import { test } from "node:test"
 
 import {
   bar,
+  barShape,
   bottlenecks,
+  barFill,
   countdown,
-  fillPercent,
   formatPercent,
+  formatReset,
   formatUsd,
+  formatUsdPair,
   GO_ACCOUNT,
   GO_MONTHLY,
   level,
@@ -25,6 +28,9 @@ import {
   normalizeMeter,
   overall,
   overallLabel,
+  remainingUsd,
+  tightest,
+  usd,
 } from "../dist/limits.js"
 
 // ---------- modelWindows ----------
@@ -153,22 +159,55 @@ test("countdown: resetsAt 非有限值时显示 now", () => {
   assert.equal(countdown(NaN, 0), "now")
 })
 
+// ---------- formatReset ----------
+
+test("formatReset: 紧凑写法，内部无空格", () => {
+  assert.equal(formatReset(0, -((9 * 24 + 19) * 60 * 60_000)), "9d19h")
+  assert.equal(formatReset(0, -((3 * 60 + 12) * 60_000)), "3h12m")
+  assert.equal(formatReset(0, -(42 * 60_000)), "42m")
+})
+
+test("formatReset: 单位数字补零，三行的个位十位都对齐", () => {
+  assert.equal(formatReset(0, -((24 + 4) * 60 * 60_000)), "1d04h")
+  assert.equal(formatReset(0, -((3 * 60 + 5) * 60_000)), "3h05m")
+  assert.equal(formatReset(0, -((2 * 24 + 7) * 60 * 60_000)), "2d07h")
+})
+
+test("formatReset: 到期与非法值都给 now", () => {
+  assert.equal(formatReset(1000, 2000), "now")
+  assert.equal(formatReset(NaN, 0), "now")
+})
+
+test("formatReset: 任何取值都不得超过 6 列且不含空格", () => {
+  for (let minutes of [1, 59, 60, 90, 1439, 1440, 10 * 24 * 60 + 23 * 60]) {
+    const text = formatReset(0, -minutes * 60_000)
+    assert.ok(!text.includes(" "), `${minutes} 分钟输出了空格: [${text}]`)
+    assert.ok(text.length <= 6, `${text} 超过 6 列`)
+  }
+})
+
 // ---------- formatPercent ----------
 
-test("formatPercent: 0 显示 0%", () => {
+test("formatPercent: 0 显示 0.0%", () => {
   assert.equal(formatPercent(0), "0.0%")
 })
 
-test("formatPercent: 10% 以下保留一位小数", () => {
+test("formatPercent: 小数位恒定，任何量级都一位", () => {
   assert.equal(formatPercent(0.7), "0.7%")
   assert.equal(formatPercent(0.04), "0.0%")
   assert.equal(formatPercent(2), "2.0%")
   assert.equal(formatPercent(9.94), "9.9%")
+  assert.equal(formatPercent(12.4), "12.4%")
+  assert.equal(formatPercent(44.5682), "44.6%")
 })
 
-test("formatPercent: 10% 以上取整", () => {
-  assert.equal(formatPercent(12.4), "12%")
-  assert.equal(formatPercent(99.9), "100%")
+test("formatPercent: 超过 100 截断，且不会写出 100.4%", () => {
+  assert.equal(formatPercent(150), "100.0%")
+  assert.equal(formatPercent(99.96), "100.0%")
+})
+
+test("formatPercent: 负数当 0", () => {
+  assert.equal(formatPercent(-3), "0.0%")
 })
 
 test("formatPercent: 非有限值显示问号", () => {
@@ -226,25 +265,163 @@ test("overallLabel: 四种状态都有文案", () => {
   assert.equal(overallLabel("limited"), "已限流")
 })
 
-// ---------- fillPercent ----------
+// ---------- barShape（取代旧 fillPercent）----------
 
-test("fillPercent: 0 返回 0，不画格子", () => {
-  assert.equal(fillPercent(0, 14), 0)
+/**
+ * 旧版 fillPercent 把「非零至少一整格」写成 Math.max(100/cells, ...)，
+ * 实测 5.3048% 被画成 7.14%（虚高 1.8 个百分点），还和同一行写的数字打脸。
+ * 下面这几条用例钉住的就是这三个真实值。
+ */
+test("barShape: 用本机实测的三个值核对半格量化", () => {
+  assert.deepEqual(barShape(5.3048, 14), { cells: 0, half: true })
+  assert.deepEqual(barShape(12.0168, 14), { cells: 1, half: true })
+  assert.deepEqual(barShape(44.5682, 14), { cells: 6, half: false })
 })
 
-test("fillPercent: 极小值至少给一格，否则渲染不出来", () => {
-  assert.equal(fillPercent(0.9, 14), 100 / 14)
+test("barShape: 0 什么都不画", () => {
+  assert.deepEqual(barShape(0, 14), { cells: 0, half: false })
 })
 
-test("fillPercent: 正常值原样返回", () => {
-  assert.equal(fillPercent(50, 14), 50)
+test("barShape: 非零极小值至少给半个格，不再虚高到一整格", () => {
+  assert.deepEqual(barShape(0.1, 14), { cells: 0, half: true })
+  assert.deepEqual(barShape(0.9, 14), { cells: 0, half: true })
 })
 
-test("fillPercent: 超过 100 截断到 100", () => {
-  assert.equal(fillPercent(150, 14), 100)
+test("barShape: 100 铺满，超过 100 也不溢出", () => {
+  assert.deepEqual(barShape(100, 14), { cells: 14, half: false })
+  assert.deepEqual(barShape(150, 14), { cells: 14, half: false })
 })
 
-test("fillPercent: 非法输入返回 0", () => {
-  assert.equal(fillPercent(NaN, 14), 0)
-  assert.equal(fillPercent(50, 0), 0)
+test("barShape: 非法输入与零格宽都不画", () => {
+  assert.deepEqual(barShape(NaN, 14), { cells: 0, half: false })
+  assert.deepEqual(barShape(-5, 14), { cells: 0, half: false })
+  assert.deepEqual(barShape(50, 0), { cells: 0, half: false })
+})
+
+test("barShape: 画出来的宽度与真实值的偏差不超过半个格", () => {
+  for (const cells of [10, 14, 20, 26, 40]) {
+    for (const percent of [0.05, 3, 5.3048, 12.0168, 25, 44.5682, 74.9, 76, 90, 99.9, 100]) {
+      const shape = barShape(percent, cells)
+      const drawn = shape.cells + (shape.half ? 0.5 : 0)
+      const want = (Math.min(100, percent) / 100) * cells
+      assert.ok(
+        Math.abs(drawn - want) <= 0.5 + 1e-9,
+        `${percent}% / ${cells} 格：画 ${drawn} 格，该画 ${want.toFixed(3)} 格`,
+      )
+    }
+  }
+})
+
+test("barShape: 格子越宽误差越小（自适应加宽的意义所在）", () => {
+  const err = (cells) => {
+    const s = barShape(5.3048, cells)
+    return Math.abs(s.cells + (s.half ? 0.5 : 0) - (5.3048 / 100) * cells) / cells * 100
+  }
+  assert.ok(err(26) < err(14), `26 格应当比 14 格准：${err(14).toFixed(2)}% vs ${err(26).toFixed(2)}%`)
+})
+
+// ---------- barFill（单行条的填充布局）----------
+// 这里曾经是两行高的圆角胶囊，端点用四象限块 ▟▜▙▛。宽度属性我验过安全（EAW=N），
+// 但字体把那些 glyph 画成硬切的四分之一方块，条的左右边缘全成锯齿，两行高还把
+// 标签和数字劈成两行撑开行距。宽度安全不等于好看，退回单行；胶囊留下的
+// halfAt 语义（哪一列只吃掉一半）继续用 ▐ 表达。
+
+test("barFill: 填充列数不超过轨道格数", () => {
+  for (let cells = 1; cells <= 40; cells++) {
+    for (const percent of [0, 0.05, 3, 12.0168, 45.8, 90, 97.5, 100, 150]) {
+      const { filled } = barFill(percent, cells)
+      assert.ok(filled >= 0 && filled <= cells, `${percent}% / ${cells} 格：filled=${filled} 越界`)
+    }
+  }
+})
+
+test("barFill: 半格落在 filled 的最后一列", () => {
+  const a = barFill(45.8, 19)
+  assert.equal(a.filled, 9)
+  assert.equal(a.halfAt, a.filled - 1)
+  const b = barFill(97.5, 19)
+  assert.equal(b.filled, 19)
+  assert.equal(b.halfAt, 18)
+})
+
+test("barFill: 没有半格时 halfAt 为 -1", () => {
+  assert.deepEqual(barFill(0, 19), { filled: 0, halfAt: -1 })
+  assert.deepEqual(barFill(100, 19), { filled: 19, halfAt: -1 })
+})
+
+test("barFill: 不足一整格只给半格，不虚高一整格", () => {
+  const a = barFill(0.05, 18)
+  assert.equal(a.filled, 1)
+  assert.equal(a.halfAt, 0)
+  // 18 格里半格是 2.78%，旧规则会染整整一格（5.56%）
+  assert.equal((a.halfAt + 0.5) / 18 * 100, 2.7777777777777777)
+})
+
+test("barFill: 非法输入与零格宽都不画", () => {
+  assert.deepEqual(barFill(NaN, 18), { filled: 0, halfAt: -1 })
+  assert.deepEqual(barFill(-5, 18), { filled: 0, halfAt: -1 })
+  assert.deepEqual(barFill(50, 0), { filled: 0, halfAt: -1 })
+})
+
+test("barFill: 整格 + 半格 + 空底恰好铺满轨道", () => {
+  for (let cells = 1; cells <= 32; cells++) {
+    for (const percent of [0.1, 12.0168, 45.8, 75, 97.5, 100]) {
+      const { filled, halfAt } = barFill(percent, cells)
+      const solid = filled - (halfAt >= 0 ? 1 : 0)
+      const blank = Math.max(0, cells - filled)
+      assert.equal(
+        solid + (halfAt >= 0 ? 1 : 0) + blank,
+        cells,
+        `${percent}% / ${cells} 格：单行渲染会留白或溢出`,
+      )
+    }
+  }
+})
+
+// ---------- 美元读数 ----------
+
+test("usd: API 给了绝对值时直接用它", () => {
+  const m = { percent: 44.5682, limited: false, resetsAt: 0, usedUsd: 26.7409, limitUsd: 60 }
+  assert.deepEqual(usd(m, "monthly"), { used: 26.7409, limit: 60 })
+  assert.equal(formatUsdPair(m, "monthly"), "$26.74 / $60.00")
+  assert.equal(remainingUsd(m, "monthly").toFixed(2), "33.26")
+})
+
+test("usd: 只有百分比时（走宿主接口那条路）用账户额度表反推", () => {
+  const m = { percent: 50, limited: false, resetsAt: 0 }
+  assert.deepEqual(usd(m, "weekly"), { used: 15, limit: 30 })
+  assert.equal(formatUsdPair(m, "weekly"), "$15.00 / $30.00")
+})
+
+test("usd: 拿不到上限就返回 null，格式化成空串而不是假 $0.00", () => {
+  const m = { percent: 12, limited: false, resetsAt: 0, usedUsd: 3 }
+  assert.equal(usd(m), null)
+  assert.equal(formatUsdPair(m), "")
+  assert.equal(remainingUsd(m), null)
+})
+
+test("usd: 超额时剩余额度归零，不显示负数", () => {
+  const m = { percent: 108, limited: false, resetsAt: 0, usedUsd: 65, limitUsd: 60 }
+  assert.equal(remainingUsd(m, "monthly"), 0)
+})
+
+test("normalizeMeter: 绝对值缺省时不塞 key，保持结构干净", () => {
+  assert.deepEqual(normalizeMeter({ percent: 1, usedUsd: Number.NaN }), {
+    percent: 1,
+    limited: false,
+    resetsAt: 0,
+  })
+  assert.deepEqual(normalizeMeter({ percent: 1, usedUsd: 0.5, limitUsd: 12 }).usedUsd, 0.5)
+})
+
+// ---------- tightest ----------
+
+test("tightest: 返回百分比最高的窗口", () => {
+  const found = { rolling: meter(5.3048), weekly: meter(44.5682), monthly: meter(12.0168) }
+  assert.equal(tightest(found).key, "weekly")
+})
+
+test("tightest: 三个相同取第一个，不返回 undefined", () => {
+  const found = { rolling: meter(1), weekly: meter(1), monthly: meter(1) }
+  assert.equal(tightest(found).key, "rolling")
 })

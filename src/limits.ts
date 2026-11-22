@@ -126,10 +126,18 @@ export function bar(percent: number, width: number): string {
 
 export type Level = "ok" | "warn" | "danger"
 
-/** 阈值：75% 起警告，90% 起危险，和官方内置插件的分级一致。 */
+/**
+ * 压力阈值。75% 起警告、90% 起危险，和官方内置插件的分级一致。
+ *
+ * 抽成常量是因为 level()、overall()、轨道分区三处都要用它，
+ * 之前各写一份字面量，改一处就会让条的颜色和状态词互相打脸。
+ */
+export const WARN_AT = 75
+export const DANGER_AT = 90
+
 export function level(percent: number): Level {
-  if (percent >= 90) return "danger"
-  if (percent >= 75) return "warn"
+  if (percent >= DANGER_AT) return "danger"
+  if (percent >= WARN_AT) return "warn"
   return "ok"
 }
 
@@ -169,16 +177,72 @@ export function formatUsdFine(value: number): string {
 }
 
 /**
+ * 紧凑倒计时：`9d19h` / `3h12m` / `12m`，最长 6 字符、内部无空格。
+ *
+ * countdown() 的 `9d 19h` 中间那个空格让三行对不齐：列宽一旦固定，
+ * 带空格的写法会把后半截挤到屏幕外，看着就是"时间零零散散"。
+ */
+export function formatReset(resetsAt: number, now: number): string {
+  const ms = resetsAt - now
+  if (!Number.isFinite(ms) || ms <= 0) return "now"
+  const totalMinutes = Math.floor(ms / 60_000)
+  const days = Math.floor(totalMinutes / 1440)
+  const hours = Math.floor((totalMinutes % 1440) / 60)
+  const minutes = totalMinutes % 60
+  const pad = (n: number) => String(n).padStart(2, "0")
+  if (days > 0) return `${days}d${pad(hours)}h`
+  if (hours > 0) return `${hours}h${pad(minutes)}m`
+  return `${minutes}m`
+}
+
+/**
  * 百分比格式化。
  *
- * 10% 以下统一保留一位小数（2.0%、0.6%、0.3%），10% 以上取整。
- * 这样三行的数字宽度一致，右对齐后不会参差；同时 0.04% 也不会被
- * 四舍五入成 0% 看起来像没生效。
+ * 统一一位小数：之前 10% 以下带小数、以上取整，于是同一面板里
+ * 写着 `45%` 的配上一根按 44.6% 画的条，读数自己先打起来。
+ * 位数一致之后 padStart 才能真正右对齐，扫读时列是齐的。
  */
 export function formatPercent(percent: number): string {
   if (!Number.isFinite(percent)) return "?"
-  if (percent < 10) return `${percent.toFixed(1)}%`
-  return `${Math.round(percent)}%`
+  return `${Math.max(0, Math.min(100, percent)).toFixed(1)}%`
+}
+
+/** 取出「已用 / 上限」美元。 */
+export function usd(meter: Meter, window?: Window): { used: number; limit: number } | null {
+  const limit = window ? (meter.limitUsd ?? GO_ACCOUNT[window]) : meter.limitUsd
+  if (!Number.isFinite(limit) || !limit || limit <= 0) return null
+  const used = Number.isFinite(meter.usedUsd as number)
+    ? (meter.usedUsd as number)
+    : (limit * meter.percent) / 100
+  return { used, limit }
+}
+
+/**
+ * `$26.74 / $60.00`。
+ *
+ * 拿不到绝对值时返回空串，让调用方退回百分比列——不拿 0 冒充数据。
+ */
+export function formatUsdPair(meter: Meter, window?: Window): string {
+  const value = usd(meter, window)
+  if (!value) return ""
+  return `$${value.used.toFixed(2)} / $${value.limit.toFixed(2)}`
+}
+
+/** 还剩多少美元，负数当 0（撞墙边缘不该显示 -0.31）。 */
+export function remainingUsd(meter: Meter, window?: Window): number | null {
+  const value = usd(meter, window)
+  if (!value) return null
+  return Math.max(0, value.limit - value.used)
+}
+
+export type Meter = {
+  percent: number
+  limited: boolean
+  resetsAt: number
+  /** 已用美元。API 的 micro-cents 能精确到 $0.0001，绝对值比百分比有用得多。 */
+  usedUsd?: number
+  /** 该窗口的美元上限。缺省时 UI 退回 GO_ACCOUNT 反推。 */
+  limitUsd?: number
 }
 
 /**
@@ -187,22 +251,22 @@ export function formatPercent(percent: number): string {
  * 宿主返回的 resetsAt 是 epoch 毫秒；Go 的 HTTP 接口返回的是 ISO 字符串。
  * 这里只接受毫秒，ISO 的转换放在调用方做，避免两种格式混进来。
  */
-export type Meter = {
-  percent: number
-  limited: boolean
-  resetsAt: number
-}
-
 export function normalizeMeter(input: {
   percent?: number
   limited?: boolean
   resetsAt?: number
+  usedUsd?: number
+  limitUsd?: number
 }): Meter {
-  return {
+  const meter: Meter = {
     percent: Number.isFinite(input.percent) ? Math.max(0, input.percent ?? 0) : 0,
     limited: input.limited === true,
     resetsAt: Number.isFinite(input.resetsAt) ? (input.resetsAt ?? 0) : 0,
   }
+  // 绝对值是增量信息：拿不到就留空，让 UI 显式退回百分比，而不是显示 $0.00 冒充数据
+  if (Number.isFinite(input.usedUsd)) meter.usedUsd = input.usedUsd
+  if (Number.isFinite(input.limitUsd)) meter.limitUsd = input.limitUsd
+  return meter
 }
 
 /** 三个窗口合起来的整体状态。 */
@@ -218,9 +282,23 @@ export function overall(meters: Record<Window, Meter>): Overall {
   const values = [meters.rolling, meters.weekly, meters.monthly]
   if (values.some((meter) => meter.limited)) return "limited"
   const highest = Math.max(...values.map((meter) => meter.percent))
-  if (highest >= 90) return "danger"
-  if (highest >= 75) return "warn"
+  if (highest >= DANGER_AT) return "danger"
+  if (highest >= WARN_AT) return "warn"
   return "ok"
+}
+
+/**
+ * 三个窗口里最紧的那个，也就是最先撞墙的那个。
+ *
+ * 右上角原来只写「正常」，而条的颜色已经在说同一件事，等于白占最醒目的位置。
+ * 换成「最紧的是哪个窗口 + 还剩多少美元」才是多出来的一格信息。
+ */
+export function tightest(meters: Record<Window, Meter>): { key: Window; meter: Meter } {
+  const order: Window[] = ["rolling", "weekly", "monthly"]
+  return order.reduce(
+    (best, key) => (meters[key].percent > best.meter.percent ? { key, meter: meters[key] } : best),
+    { key: order[0], meter: meters[order[0]] },
+  )
 }
 
 export function overallLabel(value: Overall): string {
@@ -231,14 +309,43 @@ export function overallLabel(value: Overall): string {
 }
 
 /**
- * 进度条填充宽度，单位是百分比。
+ * 进度条的形状：整格数，外加一个可选的半格。
  *
- * 非零值至少给一格：14 格的条里 0.9% 只有 0.13 格，Yoga 取整后什么都不画，
- * 看起来像没数据。给一格既能看到「有消耗」，又不至于夸张。
+ * 半格是终端里能稳定表达的最小单位。U+2590 RIGHT HALF BLOCK（▐）的
+ * East_Asian_Width 是 **N**，任何终端都算 1 列；而 █▉▊▋▌▍▎▏ 那一排八分位
+ * 全是 **A（Ambiguous）**，东亚 locale 下会被某些终端算成 2 列，把行撑破。
+ * 所以这里只做二分，不去追八分位。
+ *
+ * 旧版 fillPercent 用「非零至少一整格」兜住 Yoga 的取整，代价是 14 格里
+ * 所有低于 7.14% 的值都被画成 7.14%：实测 5.3% 画成 1 格，虚高 1.8 个百分点，
+ * 还和同一行写的 5.3% 打脸。改成半格量化以后，同样的值虚高减半。
  */
-export function fillPercent(percent: number, cells: number): number {
-  if (!Number.isFinite(percent) || percent <= 0 || cells <= 0) return 0
-  return Math.max(100 / cells, Math.min(100, percent))
+export type BarShape = { cells: number; half: boolean }
+
+export function barShape(percent: number, cells: number): BarShape {
+  if (!Number.isFinite(percent) || percent <= 0 || cells <= 0) return { cells: 0, half: false }
+  const units = Math.max(1, Math.round((Math.min(100, percent) / 100) * cells * 2))
+  return { cells: Math.floor(units / 2), half: units % 2 === 1 }
+}
+
+/**
+ * 单行进度条的填充布局。
+ *
+ * filled 含半格那一列（半格画 ▐，左半填充右半轨道），halfAt=-1 表示没有半格。
+ *
+ * 这里曾经是两行高的圆角胶囊，端点用四象限块 ▟▜▙▛。宽度属性我验过是安全的
+ * （EAW=N，不会被中文终端算成两列），但实际不好看：那些 glyph 是硬切的四分之一
+ * 方块，条的左右边缘全成了锯齿；两行高还把标签挤到上行、数字分到两行，行距撑开。
+ * 宽度安全不等于好看，撤了。
+ */
+export function barFill(percent: number, cells: number): { filled: number; halfAt: number } {
+  const total = Math.max(0, Math.floor(cells))
+  if (total === 0) return { filled: 0, halfAt: -1 }
+
+  const shape = barShape(percent, total)
+  const filled = shape.cells + (shape.half ? 1 : 0)
+  const at = filled - 1
+  return { filled, halfAt: shape.half && at >= 0 && at < total ? at : -1 }
 }
 
 

@@ -62,6 +62,9 @@ function meterFrom(raw: any): Meter {
     percent: limit > 0 ? (used / limit) * 100 : 0,
     limited: false,
     resetsAt: typeof raw?.resetsAt === "string" ? Date.parse(raw.resetsAt) : 0,
+    // 绝对值一并带上：这个接口本来就是 micro-cent 精度，压成百分比是把信息丢掉
+    usedUsd: used / 1e8,
+    limitUsd: limit > 0 ? limit / 1e8 : undefined,
   })
 }
 
