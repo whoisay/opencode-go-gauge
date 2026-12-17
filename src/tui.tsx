@@ -330,14 +330,17 @@ function Panel(props: { context: Context }) {
                 const blank = createMemo(() => Math.max(0, cells() - bar().filled))
                 const fill = createMemo(() => fillColor(meter().percent))
                 const isTight = createMemo(() => tight()?.key === key)
+                // 标签颜色跟该窗口自己的等级走：越过 75% / 90% 但不最紧的窗口（比如 5h 76% 而 week 80%），
+                // 进度条已经是警告 / 危险色，标签也必须同色，否则同一行里条和标签各说各的。
+                // 加粗只留给最紧窗口当标记（正常状态下它仍是唯一被点亮的绿标签）。
+                const hot = createMemo(() => isTight() || level(meter().percent) !== "ok")
                 // 右对齐后三条的进度条起点在同一条竖线上；末尾的空格把标签和条隔开。
                 const label = () => LABELS[key].padStart(LABEL_WIDTH - 1) + " "
 
                 return (
                   <box flexDirection="row" height={1}>
-                    {/* 最紧的窗口用该行状态色 + 加粗标出来，比行首 `>` 干净，
-                        也不再额外占一列 */}
-                    <text fg={isTight() ? fill() : mutedColor()}>
+                    {/* 标签颜色 = 自身等级（越阈值）或最紧窗口的状态色；只有最紧窗口加粗 */}
+                    <text fg={hot() ? fill() : mutedColor()}>
                       {isTight() ? <b>{label()}</b> : label()}
                     </text>
 
