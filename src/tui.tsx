@@ -65,6 +65,22 @@ const LABELS: Record<Window, string> = {
 const WINDOWS: Window[] = ["rolling", "weekly", "monthly"]
 
 /**
+ * 跨组件实例保留的最近一次数据。
+ *
+ * 宿主在切换会话时会重建 `sidebar.content` 的插件组件（进出子会话都会），组件内的
+ * signal 随之清零；没有这层缓存的话，每次切回主会话都要从「读取中…」重新拉一遍。
+ * 缓存只在插件模块内有效（进程退出即消失），不落盘。
+ */
+type GaugeCache = {
+  meters: GoMeters | null
+  entries: Entry[]
+  error: string | null
+  /** 最近一次 load 结束的时间（epoch ms），用于判断缓存是否还新鲜。 */
+  fetchedAt: number
+}
+const gaugeCache: GaugeCache = { meters: null, entries: [], error: null, fetchedAt: 0 }
+
+/**
  * 模型名按显示宽度截断，给右侧金额列让位。
  *
  * 模型名大多是 ASCII，但个别自定义 provider 的 ID 可能带中文；
@@ -124,9 +140,10 @@ function Panel(props: { context: Context }) {
     initial: { open: true },
   })
 
-  const [meters, setMeters] = createSignal<GoMeters | null>(null)
-  const [entries, setEntries] = createSignal<Entry[]>([])
-  const [error, setError] = createSignal<string | null>(null)
+  // 初始值取模块级缓存：组件被宿主重建时先用上次的数据渲染，不在界面上闪「读取中…」
+  const [meters, setMeters] = createSignal<GoMeters | null>(gaugeCache.meters)
+  const [entries, setEntries] = createSignal<Entry[]>(gaugeCache.entries)
+  const [error, setError] = createSignal<string | null>(gaugeCache.error)
   const [now, setNow] = createSignal(Date.now())
   /** 面板自己的列数，由布局量出来。上一版就是没量这个，才要了 30 列数字把行撑爆。 */
   const [panelCells, setPanelCells] = createSignal(0)
@@ -162,7 +179,9 @@ function Panel(props: { context: Context }) {
 
   const load = async () => {
     // 账本和接口是两条独立的数据源，账本读失败不该拖垮配额显示
-    setEntries(readLedger())
+    const nextEntries = readLedger()
+    gaugeCache.entries = nextEntries
+    if (alive) setEntries(nextEntries)
 
     // 先试宿主自带的接口：有 Console 登录态时它能直接给 go 字段。
     // 本机只有 API key，这个分支通常拿不到，所以下面还有一条 API 兜底。
@@ -170,12 +189,16 @@ function Panel(props: { context: Context }) {
       const res = await props.context.client.experimental.usage.limits()
       const go = res.data?.go
       if (go) {
-        if (!alive) return
-        setMeters({
+        const next: GoMeters = {
           rolling: { percent: go.rolling.percent, limited: go.rolling.limited, resetsAt: go.rolling.resetsAt },
           weekly: { percent: go.weekly.percent, limited: go.weekly.limited, resetsAt: go.weekly.resetsAt },
           monthly: { percent: go.monthly.percent, limited: go.monthly.limited, resetsAt: go.monthly.resetsAt },
-        })
+        }
+        gaugeCache.meters = next
+        gaugeCache.error = null
+        gaugeCache.fetchedAt = Date.now()
+        if (!alive) return
+        setMeters(next)
         setError(null)
         return
       }
@@ -184,21 +207,40 @@ function Panel(props: { context: Context }) {
     }
 
     const result = await fetchGoMeters()
-    if (!alive) return
     if (result.kind === "ok") {
+      gaugeCache.meters = result.meters
+      gaugeCache.error = null
+      gaugeCache.fetchedAt = Date.now()
+      if (!alive) return
       setMeters(result.meters)
       setError(null)
       return
     }
+    gaugeCache.error = result.message
+    gaugeCache.fetchedAt = Date.now()
+    if (!alive) return
     setError(result.message)
   }
 
-  void load()
-  const poll = setInterval(load, POLL_MS)
+  // 切会话导致组件重建时：缓存还新鲜就直接显示旧值，等它过期再刷新，不重复打接口；
+  // 缓存过期或还没有数据才立刻 load（旧值仍会先显示，新数据回来静默替换）。
+  let kick: ReturnType<typeof setTimeout> | undefined
+  let poll: ReturnType<typeof setInterval> | undefined
+  const age = Date.now() - gaugeCache.fetchedAt
+  if (gaugeCache.meters && age >= 0 && age < POLL_MS) {
+    kick = setTimeout(() => {
+      void load()
+      poll = setInterval(load, POLL_MS)
+    }, Math.max(1000, POLL_MS - age))
+  } else {
+    void load()
+    poll = setInterval(load, POLL_MS)
+  }
   const clock = setInterval(() => setNow(Date.now()), CLOCK_MS)
   onCleanup(() => {
     alive = false
-    clearInterval(poll)
+    if (kick) clearTimeout(kick)
+    if (poll) clearInterval(poll)
     clearInterval(clock)
   })
 
