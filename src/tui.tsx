@@ -48,13 +48,12 @@ const RESET_WIDTH = 6
  */
 const NEED_FULL = 30
 /**
- * 标题行内容宽（不含根左右留白）到这个数字，才追加剩余金额。
+ * 持久化 key，和插件 id 一致，换插件时不会串。
  *
- * 标题「◆ Go 用量」9 列 + 间隔 1 列 + 状态词 8 列 + 间隔 1 列 +
- * 「· 5h 还剩 $1.08」15 列 = 34 列。比这更窄时金额会把标题行挤到折行。
+ * 标题行右侧剩余金额的显隐不再用固定列数阈值：完整说明「· week 还剩 $6.34」
+ * 要 36 列（5h 只要 34 列），固定阈值会让 week/month 溢出被裁；
+ * 现在由 summaryDetail 按真实显示列数动态决定完整 / 紧凑 / 隐藏（见 textCells）。
  */
-const NEED_MONEY = 34
-/** 持久化 key，和插件 id 一致，换插件时不会串。 */
 const STORAGE_KEY = "opencode-go-gauge"
 
 const LABELS: Record<Window, string> = {
@@ -82,6 +81,13 @@ function fitModel(value: string, max: number): string {
     width += w
   }
   return value
+}
+
+/** 估算一串文本在终端里的显示列数（宽字符 2 列，其余 1 列），用于标题行宽度预算。 */
+function textCells(value: string): number {
+  let width = 0
+  for (const char of value) width += (char.codePointAt(0) ?? 0) > 0xff ? 2 : 1
+  return width
 }
 
 function Panel(props: { context: Context }) {
@@ -213,17 +219,29 @@ function Panel(props: { context: Context }) {
    *
    * 状态词本身由标题行单独渲染（状态色加粗），这里只返回后面的灰色说明，
    * 两段之间那个空格由标题行的 gap 负责，所以这里不再带前导空格。
+   *
+   * 宽度按真实显示列数动态算，放不下时逐级降级，绝不溢出被裁：
+   *   宽 → 「· week 还剩 $6.34」；稍窄 → 「· week 剩 $6.34」；再窄 → 只留状态词。
+   * 之前固定按「5h」（2 列）估算成 34 列，换成 week/month 或金额到两位数就截断。
    */
   const summaryDetail = createMemo(() => {
     const value = state()
     const found = meters()
     // 正常态不解释；已限流时额度已经用完，「还剩 $0.00」没有信息量，只留状态词
     if (!value || !found || value === "ok" || value === "limited") return ""
-    if (panelCells() < NEED_MONEY) return ""
+    const total = panelCells()
+    if (total <= 0) return ""
     const top = tightest(found)
     const left = remainingUsd(top.meter, top.key)
     if (left === null) return ""
-    return `· ${LABELS[top.key]} 还剩 $${left.toFixed(2)}`
+    const money = `$${left.toFixed(2)}`
+    // 标题「◆ Go 用量」9 列 + gap 1 + 状态词（全中文，每字 2 列）+ gap 1
+    const fixed = 9 + 1 + textCells(overallLabel(value)) + 1
+    const full = `· ${LABELS[top.key]} 还剩 ${money}`
+    if (fixed + textCells(full) <= total) return full
+    const short = `· ${LABELS[top.key]} 剩 ${money}`
+    if (fixed + textCells(short) <= total) return short
+    return ""
   })
 
   /**
@@ -279,12 +297,16 @@ function Panel(props: { context: Context }) {
           </box>
           <box flexGrow={1} />
           <Show when={state()}>
-            <text fg={statusColor()}>
-              <b>{overallLabel(state()!)}</b>
-            </text>
-            <Show when={summaryDetail()}>
-              <text fg={mutedColor()}>{summaryDetail()}</text>
-            </Show>
+            {/* 状态词和说明作为一组不参与收缩：宽度不够时宁可少显示说明，
+                也不能让「接近上限」被挤掉一个字 */}
+            <box flexDirection="row" gap={1} flexShrink={0}>
+              <text fg={statusColor()}>
+                <b>{overallLabel(state()!)}</b>
+              </text>
+              <Show when={summaryDetail()}>
+                <text fg={mutedColor()}>{summaryDetail()}</text>
+              </Show>
+            </box>
           </Show>
         </box>
 
