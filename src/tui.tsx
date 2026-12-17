@@ -27,26 +27,32 @@ const POLL_MS = 60_000
 /** 倒计时单独刷新，比轮询快一倍，看起来才像在走。 */
 const CLOCK_MS = 30_000
 /** 轨道最少几格。比这更窄就先把倒计时列让出去。 */
-const BAR_MIN_CELLS = 10
+const BAR_MIN_CELLS = 8
 /**
- * 标签列宽：1 列给最紧窗口的 > 标记，5 列够 month，再留 1 列空格。
+ * 标签列宽：5 列右对齐（month 最长），外加 1 列与进度条的间隔。
  *
- * 之前给的是 6，month 行正好被填满，标签和条之间没有间隔，
- * 三行里就它看着粘在一起。
+ * 标签右对齐后三条的进度条起点在同一条竖线上，`5h` 不会孤零零缩在左边。
+ * 最紧窗口不再用行首 `>` 标记，改成标签本身用该窗口的状态色加粗。
  */
-const LABEL_WIDTH = 7
+const LABEL_WIDTH = 6
 /** 百分比列宽：45.8% 占 5 字符，100.0% 占 6 字符。 */
 const PERCENT_WIDTH = 6
-/** 倒计时列宽：9d18h 最长 6 字符，含前置空格。 */
-const RESET_WIDTH = 7
+/** 倒计时列宽：9d18h 最长 6 字符。 */
+const RESET_WIDTH = 6
 /**
- * 内层至少要这么宽才同时放百分比和倒计时两列。
+ * 圆角框内（去掉左右边框和左右各 1 列内边距后）至少要这么宽，才同时放百分比和倒计时两列。
  *
- * 数字列共 13 列、标签 7 列，29 列时轨道还剩 9 格；再窄就宁可丢倒计时，
+ * 固定列 = 标签 6 + 空格 1 + 百分比 6 + 空格 1 + 倒计时 6 = 20 列，
+ * 外加轨道（至少 10 格）刚好 30 列；再窄就宁可丢倒计时，
  * 也不能让轨道缩到几格——那等于把精度扔掉。
  */
-const NEED_FULL = 29
-/** 内层宽到这个数字，右上角才追加剩余额度。 */
+const NEED_FULL = 30
+/**
+ * 标题行内容宽（不含根左右留白）到这个数字，才追加剩余金额。
+ *
+ * 标题「◆ Go 用量」9 列 + 间隔 1 列 + 状态词 8 列 + 间隔 1 列 +
+ * 「· 5h 还剩 $1.08」15 列 = 34 列。比这更窄时金额会把标题行挤到折行。
+ */
 const NEED_MONEY = 34
 /** 持久化 key，和插件 id 一致，换插件时不会串。 */
 const STORAGE_KEY = "opencode-go-gauge"
@@ -60,35 +66,29 @@ const LABELS: Record<Window, string> = {
 const WINDOWS: Window[] = ["rolling", "weekly", "monthly"]
 
 /**
- * 虚线边框字符集。
+ * 模型名按显示宽度截断，给右侧金额列让位。
  *
- * OpenTUI 的 BorderStyle 只有 single/double/rounded/heavy，没有 dashed。
- * 但 Box 支持 customBorderChars，把 horizontal 换成 "-" 就能得到虚线，
- * 而且宽度由容器决定，自适应铺满，不用手数格子。
+ * 模型名大多是 ASCII，但个别自定义 provider 的 ID 可能带中文；
+ * 统一按 2 列算宽字符，超出时用 1 列的省略号收尾。
  */
-const DASHED = {
-  topLeft: " ",
-  topRight: " ",
-  bottomLeft: " ",
-  bottomRight: " ",
-  horizontal: "-",
-  vertical: " ",
-  topT: " ",
-  bottomT: " ",
-  leftT: " ",
-  rightT: " ",
-  cross: " ",
+function fitModel(value: string, max: number): string {
+  if (max <= 1) return "…"
+  let width = 0
+  let out = ""
+  for (const char of value) {
+    const w = (char.codePointAt(0) ?? 0) > 0xff ? 2 : 1
+    if (width + w > max - 1) return out + "…"
+    out += char
+    width += w
+  }
+  return value
 }
-
-/** ▐ U+2590 RIGHT HALF BLOCK。EAW=N，稳定 1 列；八分位那排是 Ambiguous，不能用。 */
-const HALF = "▐"
 
 function Panel(props: { context: Context }) {
   // 颜色必须用 memo 包一层：主题切换时 context.theme 会变，
   // 直接写成 const 只会在组件初始化时算一次，之后永远停在旧主题上。
   const baseColor = createMemo(() => desaturateTo(props.context.theme.text.base, MAX_SAT, FALLBACK.text))
   const mutedColor = createMemo(() => desaturateTo(props.context.theme.text.muted, MAX_SAT, FALLBACK.muted))
-  const faintColor = createMemo(() => desaturateTo(props.context.theme.text.faint, MAX_SAT, FALLBACK.border))
   // accent 取主题主色。注意不能取 text.action.primary.base——
   // 那个在主题定义里就是 $text.base（白），是按钮文字色，不是主色。
   // 主色在 selected 状态：action.primary.$selected = $hue.interactive.200。
@@ -108,7 +108,11 @@ function Panel(props: { context: Context }) {
   )
 
   // 轨道淡底：让三条读起来是一组同长度的轨道，不参与表达用量多少。
-  const trackFill = createMemo(() => dimColor(faintColor(), 0.42))
+  // 用主题次要文字色再压暗一档：细线轨道（─）需要比实心色块略亮才看得清，
+  // 同时仍比读数暗得多，不会抢注意力。
+  const trackFill = createMemo(() => dimColor(mutedColor(), 0.8))
+  // 细分隔线跟主题边框色走，比正文的 faint 更轻，不跟读数抢注意力。
+  const lineColor = createMemo(() => desaturateTo(props.context.theme.border.base, MAX_SAT, FALLBACK.border))
 
   const [prefs, setPrefs] = props.context.storage.store(STORAGE_KEY, {
     initial: { open: true },
@@ -123,11 +127,17 @@ function Panel(props: { context: Context }) {
   /** 轨道真实渲染出来的列数：量化分母必须用它，不能拿预算去推算，推高了照样裁切。 */
   const [trackCells, setTrackCells] = createSignal(0)
 
-  /** 固定列预算：标签 + 百分比（+ 倒计时，取决于内层宽度）。 */
+  /**
+   * 固定列预算：标签 + 百分比（+ 倒计时，取决于框内宽度）。
+   *
+   * panelCells 量的是根内容宽（已扣掉根的左右留白），圆角框还要占
+   * 2 列边框 + 左右各 1 列内边距，所以框内可用宽度是 total - 4。
+   */
   const budget = createMemo(() => {
     const total = panelCells()
-    const withReset = total === 0 || total >= NEED_FULL
-    return { total, withReset }
+    const inner = Math.max(0, total - 4)
+    const withReset = total === 0 || inner >= NEED_FULL
+    return { total, inner, withReset }
   })
 
   const cells = createMemo(() => Math.max(1, trackCells() || BAR_MIN_CELLS))
@@ -140,7 +150,8 @@ function Panel(props: { context: Context }) {
     el.onSizeChange = sync
   }
 
-  const attachPanel = attach((el) => el.width, setPanelCells)
+  // 根 box 的 width 含左右 padding，减 2 才是内容宽（与足迹的 panelWidth 口径一致）
+  const attachPanel = attach((el) => Math.max(0, el.width - 2), setPanelCells)
   const attachTrack = attach((el) => el.width, setTrackCells)
 
   const load = async () => {
@@ -193,24 +204,26 @@ function Panel(props: { context: Context }) {
   const tight = createMemo(() => (meters() ? tightest(meters()!) : null))
 
   /**
-   * 右上角汇总。
+   * 标题行右侧的补充说明（状态词后面的部分）。
    *
-   * 正常态就只写「正常」两个字：剩下多少美元是三个窗口里最紧那个的属性，
+   * 正常态只写「正常」两个字：剩下多少美元是三个窗口里最紧那个的属性，
    * 挂在状态词后面既不说明是谁的额度，也不值得占宽度。
    * 只有真的接近上限/即将限流时，才值得花字说清是哪个窗口、还剩多少——
-   * 那才是决定「要不要收着点」的数字。中点也只在「状态 + 原因」两段之间出现。
+   * 那才是决定「要不要收着点」的数字。
+   *
+   * 状态词本身由标题行单独渲染（状态色加粗），这里只返回后面的灰色说明，
+   * 两段之间那个空格由标题行的 gap 负责，所以这里不再带前导空格。
    */
-  const summary = createMemo(() => {
+  const summaryDetail = createMemo(() => {
     const value = state()
     const found = meters()
-    if (!value || !found) return ""
-    const label = overallLabel(value)
-    if (value === "ok") return label
-    if (panelCells() < NEED_MONEY) return label
+    // 正常态不解释；已限流时额度已经用完，「还剩 $0.00」没有信息量，只留状态词
+    if (!value || !found || value === "ok" || value === "limited") return ""
+    if (panelCells() < NEED_MONEY) return ""
     const top = tightest(found)
     const left = remainingUsd(top.meter, top.key)
-    if (left === null) return label
-    return `${label} · ${LABELS[top.key]} 还剩 $${left.toFixed(2)}`
+    if (left === null) return ""
+    return `· ${LABELS[top.key]} 还剩 $${left.toFixed(2)}`
   })
 
   /**
@@ -254,111 +267,128 @@ function Panel(props: { context: Context }) {
 
   return (
     <Show when={slug()}>
-      <box flexDirection="column">
-        <box flexDirection="row" height={1}>
-          <box flexGrow={1}>
+      {/* 和「足迹」一致的左右留白：两个面板 prepend 到同一个侧栏，
+          标题和内容都从同一列起笔，边框/分隔线也只铺在内容区里。 */}
+      <box ref={attachPanel} flexDirection="column" paddingLeft={1} paddingRight={1}>
+        <box flexDirection="row" height={1} gap={1}>
+          <box flexDirection="row" gap={1} flexShrink={0}>
+            <text fg={accent()}>◆</text>
             <text fg={baseColor()}>
               <b>Go 用量</b>
             </text>
           </box>
-          <Show when={summary()}>
-            <text fg={statusColor()}>{summary()}</text>
+          <box flexGrow={1} />
+          <Show when={state()}>
+            <text fg={statusColor()}>
+              <b>{overallLabel(state()!)}</b>
+            </text>
+            <Show when={summaryDetail()}>
+              <text fg={mutedColor()}>{summaryDetail()}</text>
+            </Show>
           </Show>
         </box>
 
-        {/* 圆角外框。终端里 rounded 的四个角（╭╮╰╯）画在上下边框行上，
-            所以这个框比它包的内容多两行、左右各多一列。attachPanel 挂在框内的
-            容器上，量到的是真正可用的列数，不用再手动扣边框。 */}
+        {/* 圆角外框包住三个窗口（左右各留 1 列内边距，不让文字贴边）。
+            框内可用宽 = 根内容宽 - 4（左右边框 + 左右内边距）。 */}
         <box
           flexDirection="column"
           border={["top", "right", "bottom", "left"]}
           borderStyle="rounded"
-          borderColor={faintColor()}
+          borderColor={lineColor()}
+          paddingLeft={1}
+          paddingRight={1}
         >
-          <box ref={attachPanel} flexDirection="column">
-            <Show when={meters()}>
-              <For each={WINDOWS}>
-                {(key) => {
-                  const meter = () => meters()![key] as Meter
-                  const bar = createMemo(() => barFill(meter().percent, cells()))
-                  // solid 是纯整格部分，半格那一列单独用 ▐ 画，两者相加才是 filled
-                  // solid 是纯整格部分，半格那一列单独用 ▐ 画，两者相加才是 filled
-                  const solid = createMemo(() => bar().filled - (bar().halfAt >= 0 ? 1 : 0))
-                  const blank = createMemo(() => Math.max(0, cells() - bar().filled))
-                  const fill = createMemo(() => fillColor(meter().percent))
-                  const isTight = createMemo(() => tight()?.key === key)
+          <Show when={meters()}>
+            <For each={WINDOWS}>
+              {(key) => {
+                const meter = () => meters()![key] as Meter
+                const bar = createMemo(() => barFill(meter().percent, cells()))
+                // solid 是纯整格部分，半格那一列单独用 ▐ 画，两者相加才是 filled
+                const solid = createMemo(() => bar().filled - (bar().halfAt >= 0 ? 1 : 0))
+                const blank = createMemo(() => Math.max(0, cells() - bar().filled))
+                const fill = createMemo(() => fillColor(meter().percent))
+                const isTight = createMemo(() => tight()?.key === key)
+                // 右对齐后三条的进度条起点在同一条竖线上；末尾的空格把标签和条隔开。
+                const label = () => LABELS[key].padStart(LABEL_WIDTH - 1) + " "
 
-                  return (
-                    <box flexDirection="row" height={1}>
-                      {/* 最紧的那个窗口用行首一个 ASCII 尖括号标出来，
-                          比在右上角再写一遍窗口名便宜，也不额外占列 */}
-                      <text fg={mutedColor()}>
-                        {(isTight() ? ">" : " ").padEnd(1) + LABELS[key].padEnd(LABEL_WIDTH - 1)}
-                      </text>
+                return (
+                  <box flexDirection="row" height={1}>
+                    {/* 最紧的窗口用该行状态色 + 加粗标出来，比行首 `>` 干净，
+                        也不再额外占一列 */}
+                    <text fg={isTight() ? fill() : mutedColor()}>
+                      {isTight() ? <b>{label()}</b> : label()}
+                    </text>
 
-                      <box ref={attachTrack} flexDirection="row" flexGrow={1} height={1}>
-                        <Show when={solid() > 0}>
-                          <box width={solid()} height={1} backgroundColor={fill()} />
-                        </Show>
-                        <Show when={bar().halfAt >= 0}>
-                          {/* ▐ 的左半属于填充、右半属于轨道 */}
-                          <text fg={trackFill()} bg={fill()}>
-                            {HALF}
-                          </text>
-                        </Show>
-                        <Show when={blank() > 0}>
-                          <box width={blank()} height={1} backgroundColor={trackFill()} />
-                        </Show>
-                      </box>
-
-                      <text fg={baseColor()}>{formatPercent(meter().percent).padStart(PERCENT_WIDTH)}</text>
-                      <Show when={budget().withReset}>
-                        <text fg={faintColor()}>{formatReset(meter().resetsAt, now()).padStart(RESET_WIDTH)}</text>
+                    <box ref={attachTrack} flexDirection="row" flexGrow={1} height={1}>
+                      {/* 线条式进度条：实心粗线（━）表示已用，半格用左半段线（╸）收尾，
+                          空余部分用细线（─）当轨道。粗细对比让读数更轻快，不再是整块色块。 */}
+                      <Show when={solid() > 0}>
+                        <text fg={fill()}>{"━".repeat(solid())}</text>
+                      </Show>
+                      <Show when={bar().halfAt >= 0}>
+                        <text fg={fill()}>{"╸"}</text>
+                      </Show>
+                      <Show when={blank() > 0}>
+                        <text fg={trackFill()}>{"─".repeat(blank())}</text>
                       </Show>
                     </box>
-                  )
-                }}
-              </For>
-            </Show>
 
-            <Show when={!meters() && !error()}>
-              <text fg={mutedColor()}>读取中…</text>
-            </Show>
+                    {/* 读数与条之间空 1 列，三行数字右对齐 */}
+                    <text fg={baseColor()}>{` ${formatPercent(meter().percent).padStart(PERCENT_WIDTH)}`}</text>
+                    <Show when={budget().withReset}>
+                      <text fg={mutedColor()}>{` ${formatReset(meter().resetsAt, now()).padStart(RESET_WIDTH)}`}</text>
+                    </Show>
+                  </box>
+                )
+              }}
+            </For>
+          </Show>
 
-            <Show when={!meters() && error()}>
-              <text fg={errColor()}>{`! ${error()}`}</text>
-            </Show>
-          </box>
+          <Show when={!meters() && !error()}>
+            <text fg={mutedColor()}>读取中…</text>
+          </Show>
+
+          <Show when={!meters() && error()}>
+            <text fg={errColor()}>{`! ${error()}`}</text>
+          </Show>
         </box>
 
         <Show when={perModel().length > 0}>
-          {/* 只用上边框，字符换成 "-"，宽度跟随容器自适应 */}
-          <box height={1} border={["top"]} borderColor={faintColor()} customBorderChars={DASHED} />
-          <box onMouseDown={toggle}>
+          {/* 圆角框的底边已经起分隔作用，这里不再叠一条横线；只留 1 行呼吸空间 */}
+          <box flexDirection="row" height={1} gap={1} marginTop={1} onMouseDown={toggle}>
+            <text fg={mutedColor()}>{prefs.open ? "▼" : "▶"}</text>
             <text fg={baseColor()}>
-              <b>{`${prefs.open ? "▼" : "▶"} 模型 · 5h 消耗 (${perModel().length})`}</b>
+              <b>模型 · 5h 消耗</b>
             </text>
+            <text fg={mutedColor()}>{`(${perModel().length})`}</text>
           </box>
           <Show when={prefs.open}>
             <For each={perModel()}>
-              {(row) => (
-                <box flexDirection="row" height={1}>
-                  <box flexGrow={1}>
-                    <text fg={row.model === slug() ? accent() : mutedColor()}>{`  ${row.model}`}</text>
+              {(row) => {
+                const isCurrent = () => row.model === slug()
+                // 名称区 = 面板内容宽 - 9 列金额。名称自身有 2 列缩进，
+                // 再留 1 列余量，长模型名截断而不是把金额挤到换行/裁掉。
+                const nameLimit = () => Math.max(6, (panelCells() || 38) - 11 - 1)
+                const nameText = () => `  ${fitModel(row.model, nameLimit())}`
+                return (
+                  <box flexDirection="row" height={1}>
+                    <box flexGrow={1}>
+                      <text fg={isCurrent() ? accent() : mutedColor()}>
+                        {isCurrent() ? <b>{nameText()}</b> : nameText()}
+                      </text>
+                    </box>
+                    {/* 金额是 4 位小数的细目，9 列足够，右对齐 */}
+                    <text fg={isCurrent() ? accent() : mutedColor()}>{formatUsdFine(row.allowance).padStart(9)}</text>
                   </box>
-                  {/* 金额是 4 位小数的细目，9 列足够，不再跟上面的列抢宽度 */}
-                  <text fg={row.model === slug() ? accent() : mutedColor()}>
-                    {formatUsdFine(row.allowance).padStart(9)}
-                  </text>
-                </box>
-              )}
+                )
+              }}
             </For>
-            <text fg={faintColor()}>· 所有模型共享账户额度</text>
+            <text fg={mutedColor()}>{"  · 所有模型共享账户额度"}</text>
           </Show>
         </Show>
 
         <Show when={perModel().length === 0}>
-          <text fg={faintColor()}>账本为空，装插件后开始统计</text>
+          <text fg={mutedColor()}>账本为空，装插件后开始统计</text>
         </Show>
       </box>
     </Show>
